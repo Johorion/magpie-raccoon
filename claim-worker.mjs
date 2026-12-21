@@ -277,7 +277,7 @@ async function dragSlider(page, events) {
       if (!sliderBox || !trackBox) throw new Error("滑块几何信息不可用")
       const startX = sliderBox.x + sliderBox.width / 2
       const startY = sliderBox.y + sliderBox.height / 2
-      const endX = trackBox.x + trackBox.width + 8
+      const endX = trackBox.x + trackBox.width - sliderBox.width / 2
       let pressed = false
       let outcome
       try {
@@ -321,7 +321,16 @@ async function dragSlider(page, events) {
         lastRejection = publicError(outcome.payload, `HTTP ${outcome.status}`, outcome.status)
         await page.waitForFunction(() => window.__raccoonCaptchaState?.ready && !window.__raccoonCaptchaState?.retryPending, null, { timeout: 15_000 })
         await page.waitForTimeout(650)
-        await page.locator("#raccoon-protocol-captcha-button").click()
+        const refreshNow = page.locator("#aliyunCaptcha-sliding-refresh")
+        if (await refreshNow.isVisible().catch(() => false)) {
+          await refreshNow.click()
+        } else {
+          if (await page.locator("#aliyunCaptcha-mask").isVisible().catch(() => false)) {
+            await page.locator("#aliyunCaptcha-btn-close").click().catch(() => {})
+            await page.waitForTimeout(300)
+          }
+          await page.locator("#raccoon-protocol-captcha-button").click()
+        }
         continue
       }
       const result = resultFromClaim(outcome.payload, outcome.status)
@@ -506,6 +515,7 @@ async function initializeCaptcha(page, access, claimToken) {
               state.retryTimer = 0
               if (state.retryPending) {
                 try { await window.__raccoonCaptchaInstance?.reInitCaptcha?.() } catch {}
+                state.retryPending = false
               }
             }, 500)
           }
@@ -817,13 +827,16 @@ async function claimDailyPointsOnce({
   const relay = proxy?.mode === "socks5" ? await startBrowserProxyRelay(proxy) : null
   let browser
   try {
-    browser = await chromium.launch(claimBrowserLaunchOptions({
-      channel,
-      executablePath,
-      headless,
-      manual,
-      proxy: relay ? { server: relay.server } : proxy,
-    }))
+    browser = await chromium.launch({
+      ...claimBrowserLaunchOptions({
+        channel,
+        executablePath,
+        headless,
+        manual,
+        proxy: relay ? { server: relay.server } : proxy,
+      }),
+      ...(process.platform !== "win32" && !process.env.DISPLAY ? { env: { ...process.env, DISPLAY: ":99" } } : {}),
+    })
   } catch (error) {
     await relay?.close()
     throw error
