@@ -1,11 +1,11 @@
 {
-  "package": "magpie-raccoon",
-  "name": "商汤小浣熊",
+  "package": "magpie-raccoon-plus",
+  "name": "magpie-raccoon-plus",
   "providers": [
     "raccoon"
   ],
   "summary": {
-    "zh": "把商汤小浣熊（xiaohuanxiong.com）接成 magpie 供应商：官方客户端 1.3.3 同款请求头与登录续期、每日积分自动领取（headless 浏览器过验证码）、动态模型目录与倍率、积分/额度看板、Cliproxy 出口。",
-    "en": "Use SenseTime Raccoon (xiaohuanxiong.com) as a magpie provider: official-client 1.3.3 identity headers and token renewal, automatic daily credits, live model catalog with multipliers, points dashboard and per-account Cliproxy egress."
+    "zh": "把商汤小浣熊（xiaohuanxiong.com）接成 magpie 供应商：对齐官方客户端 1.3.7 的分层身份头与 IAM 续期、Android 手机档案无头自动签到、动态模型目录与倍率、积分/额度看板、Cliproxy 出口。",
+    "en": "Use SenseTime Raccoon (xiaohuanxiong.com) as a magpie provider: official-client 1.3.7 layered identity headers and IAM renewal, Android mobile-profile headless daily check-in, live model catalog with multipliers, points dashboard and per-account Cliproxy egress."
   }
 }

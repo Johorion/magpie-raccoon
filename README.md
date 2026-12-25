@@ -21,16 +21,16 @@
 - `tokenNeedsRefresh`: JWT `exp` 距今 ≤300 秒就该续期（插件的 `refreshLead` 5 分钟已同此）。
 - 业务码 200003 / 200009 属未授权；200901–200905 属服务错误（不判过期）。
 - 客户端身份头对齐 1.3.3：`X-Client-Name: raccoon-work`、`X-Client-Platform: desktop-macos|desktop-windows|desktop-linux`、`X-Client-Version: 1.3.3`、`X-Client-Page: background`；chat 的 `x-client-version: v1.3.3`。
-# 商汤小浣熊（Raccoon）Magpie 插件
+# magpie-raccoon-plus（商汤小浣熊 Magpie 插件）
 
-OpenCode & Magpie provider plugin for **SenseTime Raccoon (displayed as `kupa小浣熊`, `xiaohuanxiong.com`)**.
+OpenCode & Magpie provider plugin for **SenseTime Raccoon (`xiaohuanxiong.com`)**, published as **`magpie-raccoon-plus`**.
 
 ## Install
 
-In Magpie, open **Plugins → Discover**, search for **`kupa-raccoon-plugin`**, and install it. You can also install from the terminal:
+In Magpie, open **Plugins → Discover**, search for **`magpie-raccoon-plus`**, or install it from the terminal:
 
 ```sh
-magpie plugin add github:kupakupar/kupa-raccoon-plugin
+magpie plugin add github:Johorion/magpie-raccoon-plus
 ```
 
 The provider keeps the protocol ID `raccoon`, so existing Raccoon account records and routes can be reused. After installation, sign in and enable **automatic check-in** on the provider's account card. The claim worker runs in a headless browser by default.
@@ -39,7 +39,7 @@ This independent package is derived from the Raccoon provider in [magpie-communi
 
 ## 每账号出口 IP（Cliproxy）
 
-打开插件的「kupa小浣熊积分趋势」页面，展开 **出口 IP / Cliproxy**，填写 HTTP(S) 或 SOCKS5 主机、端口、基础用户名、密码、地区和 1–120 分钟 sticky 时长后保存。也可使用 `RACCOON_CLIPROXY_MODE`、`RACCOON_CLIPROXY_HOST`、`RACCOON_CLIPROXY_PORT`、`RACCOON_CLIPROXY_USERNAME`、`RACCOON_CLIPROXY_PASSWORD`、`RACCOON_CLIPROXY_REGION`、`RACCOON_CLIPROXY_STICKY_MINUTES`、`RACCOON_CLIPROXY_SESSION_SEED` 配置。
+打开插件的「小浣熊积分趋势」页面，展开 **出口 IP / Cliproxy**，填写 HTTP(S) 或 SOCKS5 主机、端口、基础用户名、密码、地区和 1–120 分钟 sticky 时长后保存。也可使用 `RACCOON_CLIPROXY_MODE`、`RACCOON_CLIPROXY_HOST`、`RACCOON_CLIPROXY_PORT`、`RACCOON_CLIPROXY_USERNAME`、`RACCOON_CLIPROXY_PASSWORD`、`RACCOON_CLIPROXY_REGION`、`RACCOON_CLIPROXY_STICKY_MINUTES`、`RACCOON_CLIPROXY_SESSION_SEED` 配置。
 
 - 按稳定 UID 生成确定且互不相同的 `sid`，同一 UID 换 Token 后不变；不同 UID 不共享会话。`sid` 使用 Cliproxy 官方前端相同的 8 位长度和 57 字符字母表，并由 HMAC 确定性映射。`sessionSeed` 首次保存时在本机生成并保留，不在页面回显。
 - 模型聊天、模型目录、Token 刷新、额度/账单查询和签到浏览器使用同一账号、同一 sticky 用户名。地区示例为 `Rand` 或 `US_DE_SG_BR`。
@@ -157,7 +157,7 @@ is kept; user/tool messages, other models and other paths pass through untouched
 
 ## 中文
 
-kupa小浣熊（SenseTime Raccoon / `xiaohuanxiong.com`）OpenCode & Magpie 提供商插件。显示名为 **kupa小浣熊**，内部协议 ID 仍为 `raccoon`，因此现有账号、路由和凭据标识无需修改。
+magpie-raccoon-plus（商汤小浣熊 / SenseTime Raccoon / `xiaohuanxiong.com`）OpenCode & Magpie 提供商插件。显示名为 **magpie-raccoon-plus**，内部协议 ID 仍为 `raccoon`，因此现有账号、路由和凭据标识无需修改。
 
 ### 功能特性
 
