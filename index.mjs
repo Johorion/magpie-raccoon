@@ -77,13 +77,14 @@ const CATALOG_TTL_MS = 10 * 60 * 1000
 
 const desktopPlatform = (plat = process.platform) =>
   plat === "darwin" ? "desktop-macos" : plat === "win32" ? "desktop-windows" : plat === "linux" ? "desktop-linux" : "unknown"
-// The identity block the desktop client's own non-chat API calls carry.
+// The native desktop UI's identity block (official 1.3.7 buildClientHeaders):
+// package clientName, OS-only platform, bare version, and request page.
 const desktopHeaders = () => clientIdentityHeaders()
 
 // ---- the desktop client's chat requests ---------------------------------------
 //
-// Raccoon's desktop client (1.3.3) sends its chats from its bundled agent
-// (box-agent 1.0.7, Python 3.12.13 with openai-python 2.8.0's AsyncOpenAI):
+// Raccoon's desktop client (1.3.7) sends its chats from its bundled agent
+// (box-agent 1.0.10, Python 3.12.13 with openai-python 2.8.0's AsyncOpenAI):
 // the SDK's own headers, and the host client's identity (box_agent.client_info
 // headers_for_url, given by the app's buildBoxAgentClientInfo: its package
 // name, desktop-<os>-<arch>, v<app version>, the system's version, channel
@@ -91,7 +92,7 @@ const desktopHeaders = () => clientIdentityHeaders()
 // neither, while Raccoon's 200109 restriction ("非官方客户端访问", plugins#1839,
 // plugins#2290) is about which client a request comes from. So a chat goes
 // with these, and nothing else the host or the agent put on it.
-const CLIENT_APP_VERSION = "1.3.3"
+const CLIENT_APP_VERSION = "1.3.7"
 const CLIENT_PACKAGE = "@raccoon/office-desktop"
 const OPENAI_PYTHON = "2.8.0"
 const CPYTHON = "3.12.13"
@@ -155,21 +156,18 @@ function clientChatHeaders(plat = process.platform, arch = process.arch) {
   return h
 }
 
-// clientIdentityHeaders is the desktop client's identity block for every request
-// that is not a chat: user_info, the model catalog, usage, bills, setting_info.
-// The gateway's risk engine reads the x-client-* block; a bare {Accept,
-// Authorization} request is answered 429 + 200109 ("检测到异常调用或非官方
-// 客户端访问").
-function clientIdentityHeaders(plat = process.platform, arch = process.arch) {
-  const h = {
-    "x-client-name": CLIENT_PACKAGE,
-    "x-client-platform": clientPlatform(plat, arch),
-    "x-client-version": `v${CLIENT_APP_VERSION}`,
-    "x-client-channel": "official",
+// Official 1.3.7 non-chat/native requests use a different identity from the
+// Python chat agent: buildClientHeaders sends clientName "raccoon-work",
+// OS-only platform, bare app version and X-Client-Page. OS version, channel,
+// rotating runtime ID and device ID belong to runtime heartbeat/trusted-device
+// calls, not to every business request.
+function clientIdentityHeaders(plat = process.platform) {
+  return {
+    "X-Client-Name": "raccoon-work",
+    "X-Client-Platform": desktopPlatform(plat),
+    "X-Client-Version": CLIENT_APP_VERSION,
+    "X-Client-Page": "background",
   }
-  const os = systemVersion(plat)
-  if (os) h["x-client-os-version"] = os
-  return h
 }
 
 const FALLBACK_MODELS = [
@@ -203,6 +201,13 @@ function decodeJwtClaims(token) {
   } catch {
     return null
   }
+}
+
+// Same protocol test as official shared/client/iamToken.ts: IAM access tokens
+// are not legacy refreshable tokens even if an old record still carries one.
+function isIamToken(access) {
+  const issuer = decodeJwtClaims(access)?.iss
+  return typeof issuer === "string" && issuer.trim().endsWith("/iam")
 }
 
 function jwtExpiryMs(token) {
@@ -292,6 +297,32 @@ async function accountPhoneOf(access) {
     return phone
   } catch {
     return ""
+  }
+}
+
+// Official accountRequests confirms an IAM token when user_info answers code
+// 200901, then retries user_info. This is a POST with an empty JSON object;
+// unlike legacy /refresh it keeps the same IAM access token and needs no
+// refresh_token. Returns true only for the documented code=0 success.
+async function confirmIamToken(access) {
+  const token = stripBearer(access)
+  if (!token || !isIamToken(token)) return false
+  try {
+    const res = await raccoonFetch(`${authBase()}/iam/confirm`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        ...clientIdentityHeaders(),
+        Authorization: "Bearer " + token,
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    })
+    const payload = await res.json().catch(() => null)
+    return res.ok && payload?.code === 0
+  } catch {
+    return false
   }
 }
 
@@ -495,8 +526,7 @@ const renewed = new Map()
 
 function canRefresh(auth) {
   if (!auth?.refresh || auth.source === "desktop") return false
-  const issuer = decodeJwtClaims(auth.access)?.iss
-  return !/(?:^|\/)iam\/?$/i.test(String(issuer ?? "").trim())
+  return !isIamToken(auth.access)
 }
 
 function refreshCredentialRefused(status, payload, text) {
@@ -541,7 +571,10 @@ async function callRefreshApi(refreshToken, accessToken = "") {
     if (refreshCredentialRefused(res.status, payload, text)) err.signIn = "expired"
     throw err
   }
-  const refresh = stripBearer(data?.refresh_token) || refreshToken
+  // Official accountState drops refreshToken as soon as a legacy refresh
+  // upgrades the account to an IAM token. Never persist a spent/stale legacy
+  // refresh token beside the IAM access token.
+  const refresh = isIamToken(access) ? "" : stripBearer(data?.refresh_token) || refreshToken
   const expires = jwtExpiryMs(access)
   const claims = decodeJwtClaims(access)
   const uid = extractUserId(claims)
@@ -1113,24 +1146,44 @@ function missingAuthorization() {
   }, { status: 424, headers: { "X-Magpie-Sign-In": "kept" } })
 }
 
-async function signInAfterChat401(refusal, auth) {
-  if (!refusal?.revoked) return "kept"
-  if (isStale(auth, 0)) return "expired"
-  if (auth?.source === "desktop") return "expired"
-  try {
-    const verified = await raccoonFetch(`${mainOrigin()}/api/web/auth/v1/user_info`, {
+async function verifyChatCredential(refusal, auth) {
+  const iam = isIamToken(auth?.access)
+  const needsCheck = Boolean(refusal?.revoked) || (iam && refusal?.code === "200901")
+  if (!needsCheck) return { state: "kept", iamConfirmed: false }
+  if (isStale(auth, 0)) return { state: "expired", iamConfirmed: false }
+  // Legacy desktop seats are read-only and cannot be revalidated for chat.
+  // An IAM token can still be confirmed online without touching auth.json.
+  if (auth?.source === "desktop" && !iam) return { state: "expired", iamConfirmed: false }
+  let verified
+  let payload
+  const readUserInfo = async () => {
+    verified = await raccoonFetch(`${mainOrigin()}/api/web/auth/v1/user_info`, {
       headers: { Accept: "application/json", ...clientIdentityHeaders(), Authorization: "Bearer " + stripBearer(auth.access) },
       signal: AbortSignal.timeout(10_000),
     })
-    if (!verified.ok && verified.status !== 401) return "kept"
-    const payload = await verified.json()
-    const check = credentialRefusal(payload)
-    if (check.revoked) return "expired"
-    if (!verified.ok || check.empty || check.code !== "0" || payload?.error) return "kept"
-    return payload.data && typeof payload.data === "object" && !Array.isArray(payload.data) ? "renewed" : "kept"
-  } catch {
-    return "kept"
+    payload = await verified.json().catch(() => null)
   }
+  try {
+    await readUserInfo()
+    let iamConfirmed = false
+    if (iam && payload?.code === 200901) {
+      iamConfirmed = await confirmIamToken(auth.access)
+      if (iamConfirmed) await readUserInfo()
+    }
+    if (!verified.ok && verified.status !== 401) return { state: "kept", iamConfirmed }
+    const check = credentialRefusal(payload)
+    if (check.revoked) return { state: "expired", iamConfirmed }
+    if (!verified.ok || check.empty || check.code !== "0" || payload?.error) return { state: "kept", iamConfirmed }
+    return payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+      ? { state: "renewed", iamConfirmed }
+      : { state: "kept", iamConfirmed }
+  } catch {
+    return { state: "kept", iamConfirmed: false }
+  }
+}
+
+async function signInAfterChat401(refusal, auth) {
+  return (await verifyChatCredential(refusal, auth)).state
 }
 
 // restrictedSaid says a refusal's body is Raccoon's 200109: as its code, at
@@ -2376,8 +2429,11 @@ async function exchangeAuthCode(code) {
   }
   const data = payload?.data ?? {}
   const access = stripBearer(data?.access_token)
-  const refresh = stripBearer(data?.refresh_token)
-  if (!res.ok || !access || !refresh) {
+  const iam = isIamToken(access)
+  // Official 1.3.7 loginWithAuthorizationCode accepts an IAM access token
+  // without a refresh token (tokens() only requires one for legacy tokens).
+  const refresh = iam ? "" : stripBearer(data?.refresh_token)
+  if (!res.ok || !access || (!refresh && !iam)) {
     throw new Error(vendorErrorText(payload, `换取凭证失败 (HTTP ${res.status})`))
   }
   return { access, refresh }
@@ -2881,8 +2937,21 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
                 refusal = await chatRefusal(res)
               } catch {}
             }
+            let signInState
+            const iam = isIamToken(a.access)
+            if (refusal && iam && (refusal.revoked || refusal.code === "200901")) {
+              const checked = await verifyChatCredential(refusal, a)
+              signInState = checked.state
+              if (checked.iamConfirmed) {
+                // Confirmation kept the same IAM bearer; retry the rejected
+                // chat once, exactly as official user_info -> confirm -> retry.
+                res = await sendOnce(a)
+                refusal = await chatRefusal(res)
+                signInState = refusal ? await signInAfterChat401(refusal, a) : res.ok ? "renewed" : "kept"
+              }
+            }
             if (magpie && refusal?.empty) return missingAuthorization()
-            const signInState = refusal ? await signInAfterChat401(refusal, a) : didRenew && res.ok ? "renewed" : "kept"
+            signInState ??= refusal ? await signInAfterChat401(refusal, a) : didRenew && res.ok ? "renewed" : "kept"
             const restricted = await restrictedAnswer(res, signInState, a?.access)
             if (restricted) return restricted
             return attachBillCredit(res, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount)
@@ -3038,6 +3107,7 @@ export const _internal = {
   stripBearer,
   decodeJwtClaims,
   jwtExpiryMs,
+  isIamToken,
   hexIdToDecimal,
   extractUserId,
   extractDisplayName,
@@ -3059,10 +3129,14 @@ export const _internal = {
   refreshCredentialRefused,
   credentialRefusal,
   signInAfterChat401,
+  verifyChatCredential,
+  confirmIamToken,
+  exchangeAuthCode,
   renewToken,
   desktopPlatform,
   clientChatHeaders,
   clientPlatform,
+  clientIdentityHeaders,
   desktopOnboardingSettled,
   onboardingLedger,
   maskSaid,

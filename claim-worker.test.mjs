@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
+import { additionalTermsDocument, androidClaimIdentity, androidClaimProfileOptions, applyAndroidClaimIdentity, claimBrowserLaunchOptions, claimProfileRoot, claimUserAgent, ClaimAttemptQueue, createClaimProfile, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, removeClaimProfile, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
@@ -29,6 +29,76 @@ test("the claim browser receives the account proxy without embedding credentials
   expect(options.proxy.server).not.toContain("{{SECRET_37k6knib}}")
   expect(options.proxy.server).not.toContain("fixture-password")
   expect(claimBrowserLaunchOptions({ headless: true }).proxy).toBeUndefined()
+})
+
+test("the automatic claim profile identifies as an Android Chrome phone with matching client hints", () => {
+  const identity = androidClaimIdentity()
+  expect(identity.userAgent)
+    .toBe("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Mobile Safari/537.36")
+  expect(identity.platform).toBe("Linux armv8l")
+  expect(identity.acceptLanguage).toBe("zh-CN,zh;q=0.9")
+  expect(identity.metadata).toMatchObject({
+    mobile: true,
+    platform: "Android",
+    platformVersion: "14.0.0",
+    model: "Pixel 7",
+    fullVersion: "160.0.8195.19",
+  })
+  expect(identity.metadata.brands.find(({ brand }) => brand === "Google Chrome").version).toBe("160")
+  expect(identity.metadata.fullVersionList.find(({ brand }) => brand === "Google Chrome").version).toBe("160.0.8195.19")
+  expect(identity.metadata.fullVersionList.find(({ brand }) => brand === "Chromium").version).toBe("160.0.8195.19")
+  expect(androidClaimProfileOptions(identity)).toEqual({
+    userAgent: identity.userAgent,
+    viewport: { width: 412, height: 839 },
+    deviceScaleFactor: 2.625,
+    isMobile: true,
+    hasTouch: true,
+    locale: "zh-CN",
+    timezoneId: "Asia/Shanghai",
+  })
+})
+
+test("the Android identity also overrides navigator.userAgentData through CDP", async () => {
+  const sent = []
+  const identity = androidClaimIdentity()
+  const context = {
+    async newCDPSession(page) {
+      expect(page).toBe("fixture-page")
+      return { async send(method, params) { sent.push([method, params]) } }
+    },
+  }
+  expect(await applyAndroidClaimIdentity(context, "fixture-page", identity)).toBe(true)
+  expect(sent).toEqual([["Emulation.setUserAgentOverride", {
+    userAgent: identity.userAgent,
+    acceptLanguage: identity.acceptLanguage,
+    platform: identity.platform,
+    userAgentMetadata: identity.metadata,
+  }]])
+  expect(await applyAndroidClaimIdentity({}, "fixture-page")).toBe(false)
+  const failing = { async newCDPSession() { return { async send() { throw new Error("CDP unavailable") } } } }
+  expect(await applyAndroidClaimIdentity(failing, "fixture-page")).toBe(false)
+})
+
+test("each automatic claim receives a unique fresh profile that is removed afterwards", () => {
+  expect(claimProfileRoot({ RACCOON_CLAIM_PROFILE_DIR: "D:\\profiles" })).toBe("D:\\profiles")
+  expect(claimProfileRoot({})).toBe(tmpdir())
+  const base = process.env.RACCOON_TEST_TEMP_DIR || tmpdir()
+  mkdirSync(base, { recursive: true })
+  const root = mkdtempSync(join(base, "raccoon-profile-test-"))
+  try {
+    const first = createClaimProfile(root)
+    const second = createClaimProfile(root)
+    expect(first).not.toBe(second)
+    expect(existsSync(first)).toBe(true)
+    expect(existsSync(second)).toBe(true)
+    expect(removeClaimProfile(first)).toBe(true)
+    expect(existsSync(first)).toBe(false)
+    expect(existsSync(second)).toBe(true)
+    expect(removeClaimProfile(second)).toBe(true)
+    expect(removeClaimProfile("")).toBe(false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 function queuePage() {

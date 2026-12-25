@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { createServer, request as httpRequest } from "node:http"
 import net from "node:net"
 import { dirname } from "node:path"
@@ -80,8 +81,10 @@ async function runScenario(name, scenario) {
   if (scenario.manualFallback === undefined) delete process.env.RACCOON_MANUAL_CLAIM
   const claims = []
   const prepares = []
+  const requests = []
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1")
+    requests.push({ path: url.pathname, headers: request.headers })
     if (url.pathname === "/work/home") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
       response.end("<!doctype html><html><body><main>本地验证码测试</main></body></html>")
@@ -231,13 +234,13 @@ async function runScenario(name, scenario) {
     if (scenario.during) await scenario.during({ claims, prepares, browsers, launchOptions })
     const result = await pending
     browser = globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
-    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
+    await scenario.assert({ result, claims, prepares, requests, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
     return { name, ok: true, prepares: prepares.length, claims: claims.length }
   } catch (error) {
     scenarioFailure = error
     browser = browser || globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     if (scenario.rejected) {
-      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
+      await scenario.rejected({ error, claims, prepares, requests, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
       return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
     }
     throw new Error(`${name}: ${error.stack || error}\nclaims=${claims.length} prepares=${prepares.length} launches=${launchOptions.length}`, { cause: error })
@@ -348,12 +351,31 @@ const scenarios = {
   },
   silent: {
     sdk: { mode: "silent" },
-    async assert({ result, claims, prepares }) {
+    async assert({ result, claims, prepares, requests, launchOptions, contextOptions }) {
       assert.equal(result.outcome, "claimed")
       assert.equal(result.grantedPoints, 300)
       assert.equal(prepares.length, 1)
       assert.equal(claims.length, 1)
       assert.equal(claims[0].claim_token, "synthetic-claim-1")
+      assert.equal(launchOptions[0].headless, true)
+      assert.equal(launchOptions[0].isMobile, true)
+      assert.equal(launchOptions[0].hasTouch, true)
+      assert.equal(launchOptions[0].deviceScaleFactor, 2.625)
+      assert.deepEqual(launchOptions[0].viewport, { width: 412, height: 839 })
+      assert.match(launchOptions[0].userAgent, /^Mozilla\/5\.0 \(Linux; Android 10; K\).* Mobile Safari\/537\.36$/)
+      assert.deepEqual(contextOptions[0].viewport, { width: 412, height: 839 })
+      assert.ok(launchOptions[0].userDataDir)
+      assert.equal(existsSync(launchOptions[0].userDataDir), false, "fresh claim profile should be removed after the claim")
+      for (const path of ["/work/home", "/api/web/office/v3/setting_info", "/api/web/points/v2/daily-claim/prepare", "/api/web/points/v2/daily-claim"]) {
+        const matching = requests.filter((candidate) => candidate.path === path)
+        assert.ok(matching.length > 0, `missing request for ${path}`)
+        if (path === "/api/web/office/v3/setting_info") continue
+        const request = matching.at(-1)
+        assert.match(request.headers["user-agent"], /Android 10; K.*Chrome\/\d+\.0\.0\.0 Mobile Safari\/537\.36/)
+        assert.equal(request.headers["sec-ch-ua-mobile"], "?1")
+        assert.equal(request.headers["sec-ch-ua-platform"], '"Android"')
+        assert.match(request.headers["sec-ch-ua"], /Google Chrome/)
+      }
     },
   },
   expired: {

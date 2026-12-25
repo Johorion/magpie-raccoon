@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { playwrightProxy, proxyFetch, startBrowserProxyRelay } from "./account-proxy.mjs"
@@ -7,6 +8,12 @@ import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
 const EXPIRED_CLAIM_CODES = new Set([1000203, 1000207])
 const MANUAL_REUSE_CODES = new Set(["CAPTCHA_CLIENT_REJECTED", "CAPTCHA_CLOSED"])
+const ANDROID_CHROME_VERSION = "160.0.8195.19"
+const ANDROID_VIEWPORT = { width: 412, height: 839 }
+const ANDROID_DEVICE_SCALE_FACTOR = 2.625
+const ANDROID_PLATFORM = "Linux armv8l"
+const ANDROID_MODEL = "Pixel 7"
+const ANDROID_PLATFORM_VERSION = "14.0.0"
 const SDK_STATE_SCRIPT = `(() => {
   const value = window.__raccoonCaptchaState || {}
   return {
@@ -344,6 +351,82 @@ async function importPlaywright(modulePath) {
 
 export function claimUserAgent(userAgent) {
   return String(userAgent || "").replace(/HeadlessChrome\//g, "Chrome/")
+}
+
+export function androidClaimIdentity() {
+  const fullVersion = ANDROID_CHROME_VERSION
+  const major = fullVersion.split(".")[0]
+  const brands = [
+    { brand: "Chromium", version: major },
+    { brand: "Google Chrome", version: major },
+    { brand: "Not?A_Brand", version: "24" },
+  ]
+  return {
+    userAgent: `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`,
+    platform: ANDROID_PLATFORM,
+    acceptLanguage: "zh-CN,zh;q=0.9",
+    metadata: {
+      brands,
+      fullVersionList: brands.map(({ brand }) => ({
+        brand,
+        version: brand === "Not?A_Brand" ? "24.0.0.0" : fullVersion,
+      })),
+      fullVersion,
+      platform: "Android",
+      platformVersion: ANDROID_PLATFORM_VERSION,
+      architecture: "",
+      model: ANDROID_MODEL,
+      mobile: true,
+      bitness: "",
+    },
+  }
+}
+
+export function androidClaimProfileOptions(identity = androidClaimIdentity()) {
+  return {
+    userAgent: identity.userAgent,
+    viewport: { ...ANDROID_VIEWPORT },
+    deviceScaleFactor: ANDROID_DEVICE_SCALE_FACTOR,
+    isMobile: true,
+    hasTouch: true,
+    locale: "zh-CN",
+    timezoneId: "Asia/Shanghai",
+  }
+}
+
+export async function applyAndroidClaimIdentity(context, page, identity = androidClaimIdentity()) {
+  if (typeof context?.newCDPSession !== "function") return false
+  try {
+    const session = await context.newCDPSession(page)
+    await session.send("Emulation.setUserAgentOverride", {
+      userAgent: identity.userAgent,
+      acceptLanguage: identity.acceptLanguage,
+      platform: identity.platform,
+      userAgentMetadata: identity.metadata,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function claimProfileRoot(env = process.env) {
+  return env.RACCOON_CLAIM_PROFILE_DIR || tmpdir()
+}
+
+export function createClaimProfile(root = claimProfileRoot()) {
+  mkdirSync(root, { recursive: true })
+  return mkdtempSync(join(root, "raccoon-claim-"))
+}
+
+export function removeClaimProfile(directory) {
+  if (!directory) return false
+  try {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 })
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function claimBrowserLaunchOptions({ channel = "", executablePath = "", headless = true, manual = false, proxy = null } = {}) {
@@ -815,31 +898,41 @@ async function claimDailyPointsOnce({
 
   const { chromium } = await importPlaywright(playwrightModule)
   const relay = proxy?.mode === "socks5" ? await startBrowserProxyRelay(proxy) : null
+  const launchOptions = claimBrowserLaunchOptions({
+    channel,
+    executablePath,
+    headless,
+    manual,
+    proxy: relay ? { server: relay.server } : proxy,
+  })
   let browser
-  try {
-    browser = await chromium.launch(claimBrowserLaunchOptions({
-      channel,
-      executablePath,
-      headless,
-      manual,
-      proxy: relay ? { server: relay.server } : proxy,
-    }))
-  } catch (error) {
-    await relay?.close()
-    throw error
-  }
+  let context
+  let profileDir
   let browserPageReady = false
   try {
-    const probe = await browser.newPage()
-    const browserUserAgent = await probe.evaluate(() => navigator.userAgent)
-    await probe.close()
-    const userAgent = claimUserAgent(browserUserAgent)
-    const context = await browser.newContext({
-      locale: "zh-CN",
-      timezoneId: "Asia/Shanghai",
-      viewport: manual ? { width: 420, height: 640 } : { width: 1280, height: 720 },
-      ...(userAgent ? { userAgent } : {}),
-    })
+    let page
+    if (manual) {
+      browser = await chromium.launch(launchOptions)
+      const probe = await browser.newPage()
+      const browserUserAgent = await probe.evaluate(() => navigator.userAgent)
+      await probe.close()
+      const userAgent = claimUserAgent(browserUserAgent)
+      context = await browser.newContext({
+        locale: "zh-CN",
+        timezoneId: "Asia/Shanghai",
+        viewport: { width: 420, height: 640 },
+        ...(userAgent ? { userAgent } : {}),
+      })
+    } else {
+      profileDir = createClaimProfile()
+      const identity = androidClaimIdentity()
+      context = await chromium.launchPersistentContext(profileDir, {
+        ...launchOptions,
+        ...androidClaimProfileOptions(identity),
+      })
+      page = context.pages()[0] || await context.newPage()
+      await applyAndroidClaimIdentity(context, page, identity)
+    }
     const cookies = [
       {
         name: "raccoon_token",
@@ -853,7 +946,7 @@ async function claimDailyPointsOnce({
     const refreshToken = String(refresh || "").trim().replace(/^Bearer\s+/i, "")
     if (refreshToken) cookies.push({ ...cookies[0], name: "raccoon_refresh_token", value: refreshToken })
     await context.addCookies(cookies)
-    const page = await context.newPage()
+    if (!page) page = await context.newPage()
     browserPageReady = true
     try {
       await page.goto(`${site}/work/home`, { waitUntil: "domcontentloaded", timeout: 45_000 })
@@ -893,7 +986,9 @@ async function claimDailyPointsOnce({
     }
     throw error
   } finally {
-    await browser.close()
+    if (manual) await browser?.close().catch(() => {})
+    else await context?.close().catch(() => {})
+    if (profileDir) removeClaimProfile(profileDir)
     await relay?.close()
   }
 }

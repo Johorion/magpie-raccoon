@@ -1,3 +1,10 @@
+## 0.2.29 · 对齐官方桌面端 1.3.7 + IAM 掉登录修复
+
+- 聊天身份：`@raccoon/office-desktop`、`desktop-windows-x64`、`v1.3.7`、`official`、OS 版本；保留 OpenAI Python 2.8.0 / CPython 3.12.13。
+- 非聊天原生 API 改为独立官方身份：`X-Client-Name: raccoon-work`、`X-Client-Platform: desktop-windows|desktop-macos|desktop-linux`、`X-Client-Version: 1.3.7`（无 v）、`X-Client-Page: background`；不再套用 chat 的 package/arch/channel/OS 头，也不伪造 device/runtime 头。
+- 掉登录修复：IAM token 不走 legacy `/refresh`；`user_info` 返回 200901 时 `POST /api/web/auth/v1/iam/confirm {}` 并用同一 bearer 重试一次；IAM 登录码交换接受无 refresh token 并丢弃旧 refresh；legacy refresh 升级为 IAM 后清空 refresh；refresh 继续携带被替换 access token 的 Authorization Bearer。
+- 本机离线回归：`raccoon.test.mjs` 159 pass / 0 fail（863 expect），全套 300 pass / 0 fail。线上风控命中率与生产 IAM 200901 仍待部署后观察。
+
 ## 0.2.27 · 非聊天 API 补上官方客户端身份头（防风控 200109）
 
 按 2026-12-18 的修复思路（另一台机 0.1.34 上的同款补丁），给所有非聊天请求补上 `clientIdentityHeaders()`：

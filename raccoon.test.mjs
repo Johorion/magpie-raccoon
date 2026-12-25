@@ -434,6 +434,117 @@ test("IAM sign-ins never use the legacy refresh endpoint, even inside the lead t
   expect(refreshCalls).toBe(0)
 })
 
+test("official 1.3.7 native API identity is separate from the Python chat identity", async () => {
+  expect(_internal.clientIdentityHeaders("win32")).toEqual({
+    "X-Client-Name": "raccoon-work",
+    "X-Client-Platform": "desktop-windows",
+    "X-Client-Version": "1.3.7",
+    "X-Client-Page": "background",
+  })
+  const chat = _internal.clientChatHeaders("win32", "x64")
+  expect(chat["x-client-name"]).toBe("@raccoon/office-desktop")
+  expect(chat["x-client-platform"]).toBe("desktop-windows-x64")
+  expect(chat["x-client-version"]).toBe("v1.3.7")
+  expect(chat["x-client-channel"]).toBe("official")
+  expect(chat["x-client-device-id"]).toBeUndefined()
+
+  const tok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let seen
+  startServer({
+    "GET /api/web/points/v1/balance": (req) => {
+      seen = Object.fromEntries(req.headers.entries())
+      return Response.json({ code: 0, data: { available_points: 42 } })
+    },
+    "GET /api/web/auth/v1/entitlement_info": () => Response.json({ code: 0, data: {} }),
+    "GET /api/web/points/v1/bills": () => Response.json({ code: 0, data: { items: [] } }),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  await hooks.auth.usage(async () => ({ type: "oauth", access: tok, refresh: "", expires: Date.now() + 3600_000 }))
+  expect(seen.authorization).toBe(`Bearer ${tok}`)
+  expect(seen["x-client-name"]).toBe("raccoon-work")
+  expect(seen["x-client-platform"]).toBe("desktop-windows")
+  expect(seen["x-client-version"]).toBe("1.3.7")
+  expect(seen["x-client-page"]).toBe("background")
+  expect(seen["x-client-channel"]).toBeUndefined()
+  expect(seen["x-client-device-id"]).toBeUndefined()
+})
+
+test("browser code exchange accepts official IAM tokens without refresh_token and drops any stale refresh", async () => {
+  const iam = fakeJwt({ iss: "xiaohuanxiong.com/iam", sub: "user-1", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const legacy = fakeJwt({ iss: "74350b", name: "Legacy", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let answer = { code: 0, data: { access_token: iam } }
+  startServer({
+    "POST /api/web/auth/v1/login_with_authorization_code": () => Response.json(answer),
+  })
+  expect(await _internal.exchangeAuthCode("code-iam")).toEqual({ access: iam, refresh: "" })
+  answer = { code: 0, data: { access_token: iam, refresh_token: "stale-legacy-refresh" } }
+  expect(await _internal.exchangeAuthCode("code-iam-with-stale-refresh")).toEqual({ access: iam, refresh: "" })
+  answer = { code: 0, data: { access_token: legacy } }
+  await expect(_internal.exchangeAuthCode("code-legacy-without-refresh")).rejects.toThrow("换取凭证失败")
+})
+
+test("IAM chat 401 with user_info 200901 confirms once and retries the same bearer", async () => {
+  const iam = fakeJwt({ iss: "https://example.test/iam", sub: "user-1", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let chats = 0
+  let confirmCalls = 0
+  let infoCalls = 0
+  let confirmBody = ""
+  let confirmHeaders = {}
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": () => {
+      chats += 1
+      return chats === 1
+        ? Response.json({ code: 200003, message: "authorization_verify_error" }, { status: 401 })
+        : Response.json({ id: "ok", choices: [{ message: { content: "ok" } }] })
+    },
+    "GET /api/web/auth/v1/user_info": () => {
+      infoCalls += 1
+      return infoCalls === 1
+        ? Response.json({ code: 200901, message: "confirmation required" })
+        : Response.json({ code: 0, data: { phone: "86 13800138000" } })
+    },
+    "POST /api/web/auth/v1/iam/confirm": async (req) => {
+      confirmCalls += 1
+      confirmBody = await req.text()
+      confirmHeaders = Object.fromEntries(req.headers.entries())
+      return Response.json({ code: 0, data: {} })
+    },
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: iam, refresh: "", expires: Date.now() + 3600_000 }))
+  const res = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    body: JSON.stringify({ model: "sn-kimi-k3", messages: [{ role: "user", content: "hi" }] }),
+  })
+  expect(res.status).toBe(200)
+  expect(res.headers.get("x-magpie-sign-in")).toBe("renewed")
+  expect(chats).toBe(2)
+  expect(confirmCalls).toBe(1)
+  expect(infoCalls).toBe(2)
+  expect(confirmBody).toBe("{}")
+  expect(confirmHeaders.authorization).toBe(`Bearer ${iam}`)
+  expect(confirmHeaders["x-client-name"]).toBe("raccoon-work")
+})
+
+test("legacy refresh sends the replaced access token as Bearer and does not retain refresh after IAM migration", async () => {
+  const oldAccess = fakeJwt({ iss: "74350b", name: "Legacy", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const iam = fakeJwt({ iss: "xiaohuanxiong.com/iam", sub: "user-1", exp: Math.floor(Date.now() / 1000) + 7200 })
+  let seenAuth = ""
+  let seenBody = null
+  startServer({
+    "POST /api/web/auth/v1/refresh": async (req) => {
+      seenAuth = req.headers.get("authorization") || ""
+      seenBody = await req.json()
+      return Response.json({ code: 0, data: { access_token: iam, refresh_token: "must-not-survive" } })
+    },
+  })
+  const next = await _internal.renewToken({ access: oldAccess, refresh: "legacy-rt" }, async () => {})
+  expect(seenAuth).toBe(`Bearer ${oldAccess}`)
+  expect(seenBody).toEqual({ refresh_token: "legacy-rt" })
+  expect(_internal.isIamToken(next.access)).toBe(true)
+  expect(next.refresh).toBe("")
+})
+
 test("a successful usage read clears an earlier lapsed mark", async () => {
   const validTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   startServer({
@@ -1807,7 +1918,7 @@ test("a chat goes with the desktop client's headers, not the agent's (plugins#22
   expect(seen["user-agent"]).toBe("AsyncOpenAI/Python 2.8.0")
   expect(seen["x-stainless-lang"]).toBe("python")
   expect(seen["x-client-name"]).toBe("@raccoon/office-desktop")
-  expect(seen["x-client-version"]).toBe("v1.3.3")
+  expect(seen["x-client-version"]).toBe("v1.3.7")
   expect(seen["x-client-channel"]).toBe("official")
   expect(seen.accept).toBe("application/json")
   expect(seen.authorization).toBe(`Bearer ${tok}`)
@@ -2929,7 +3040,7 @@ test("X-Client-Platform header derives desktop-mac on darwin and desktop-windows
     Object.defineProperty(process, "platform", { value: "win32", configurable: true })
     await hooks.auth.checkin(async () => authObj)
 
-    expect(seenPlatforms).toEqual([_internal.clientPlatform("darwin"), _internal.clientPlatform("win32")])
+    expect(seenPlatforms).toEqual(["desktop-macos", "desktop-windows"])
   } finally {
     if (origDesc) Object.defineProperty(process, "platform", origDesc)
   }

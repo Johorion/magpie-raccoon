@@ -31,6 +31,31 @@ export const chromium = {
     }
     return browser
   },
+  async launchPersistentContext(userDataDir, options = {}) {
+    const modulePath = process.env.RACCOON_TEST_PLAYWRIGHT_MODULE || "playwright-core"
+    const { chromium: realChromium } = await import(isAbsolute(modulePath) ? pathToFileURL(modulePath).href : modulePath)
+    globalThis.__raccoonClaimFixtureLaunchOptions ||= []
+    globalThis.__raccoonClaimFixtureLaunchOptions.push({ ...options, args: [...(options.args || [])], userDataDir })
+    globalThis.__raccoonClaimFixtureContextOptions ||= []
+    globalThis.__raccoonClaimFixtureContextOptions.push({ ...options })
+    const launchOptions = process.env.RACCOON_TEST_FORCE_HEADLESS === "1" ? { ...options, headless: true } : options
+    const context = await realChromium.launchPersistentContext(userDataDir, launchOptions)
+    const browser = context.browser()
+    globalThis.__raccoonClaimFixtureBrowser = browser
+    globalThis.__raccoonClaimFixtureBrowsers ||= []
+    globalThis.__raccoonClaimFixtureBrowsers.push(browser)
+    const addCookies = context.addCookies.bind(context)
+    context.addCookies = async (...args) => {
+      if (globalThis.__raccoonClaimFixtureCookieFailures > 0) {
+        globalThis.__raccoonClaimFixtureCookieFailures -= 1
+        await browser.close()
+        throw new Error("browserContext.addCookies: Target page, context or browser has been closed")
+      }
+      return addCookies(...args)
+    }
+    await context.addInitScript({ content: globalThis.__raccoonClaimFixtureSdk })
+    return context
+  },
 }
 
 export function fakeCaptchaSdk({
@@ -44,7 +69,7 @@ export function fakeCaptchaSdk({
   manualErrorOnce = false,
 } = {}) {
   return `window.initAliyunCaptcha = async (config) => {
-    const manual = window.innerWidth <= 500
+    const manual = !/Android/.test(navigator.userAgent)
     if (${JSON.stringify(error)} || (manual && ${JSON.stringify(manualErrorOnce)} && !window.__fixtureManualError)) {
       window.__fixtureManualError = true
       config.onError({ message: "fixture SDK initialization failure" })
@@ -130,7 +155,7 @@ export function fakeCaptchaSdk({
       armSlider()
     }
     button.onclick = async () => {
-      const manual = window.innerWidth <= 500
+      const manual = !/Android/.test(navigator.userAgent)
       if (manual && ${JSON.stringify(manualClose)} && !window.__fixtureManualClosed) {
         window.__fixtureManualClosed = true
         config.onClose("userDismiss")
