@@ -1,6 +1,6 @@
 {
   "name": "magpie-raccoon-plus",
-  "version": "0.2.29",
+  "version": "0.2.30",
   "description": "magpie / OpenCode 供应商插件：把商汤小浣熊（xiaohuanxiong.com）接成模型供应商 —— 官方客户端同款身份指纹与登录续期、每日积分自动领取、动态模型目录/倍率、额度看板、Cliproxy 出口。",
   "type": "module",
   "main": "./opencode.mjs",

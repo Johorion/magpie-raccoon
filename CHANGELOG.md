@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.30 — 2026-12-25
+
+- 流式读超时：`rewriteSseModel` 与 `attachBillCredit` 的每次上游读都走 `readWithTimeout`，首包 120 秒 / 包间空闲 300 秒（`RACCOON_STREAM_FIRST_MS`、`RACCOON_STREAM_IDLE_MS`），超时补 `upstream_timeout` 错误帧 + `data: [DONE]` 后关流；不设总时长上限。缺 `content-type` 的响应也套同一层，只断不写的流，不改字节。
+- 429 静默期：`Retry-After` 点明等待的 429 在本地记 `account_cooldown`（封顶 30 分钟），窗口内直接回本地 429、不发上游；没点名等待的 429 原样透传（保住既有 `plugins#1839` 语义）；200109 不变。
+- 报错带模型 id：`decorateUpstreamError` 给非 2xx 加 `x-magpie-error-model` 与 `model`，`200114` / `1000007` 补中文解释并保留商汤原话；429 只加头不改 body。
+- 请求体兜底：`objectToolParams` 给无类型工具的 `parameters` 补 `type: "object"`（+ 空 `properties`）；`capOutputTokens` 把超过目录 `output` 上限的 `max_tokens` / `max_completion_tokens` / `max_output_tokens` 压回上限。
+- 脱敏：`maskSaid` 增加 `sk-`/`pk-`/`rk-` 前缀、`AIza`、`access_token=`/`password=` 等参数对。
+- 测试：新增 `stream-guard.test.mjs` 19 项（含 loader 端到端：工具 schema 出门前补类型、命名等待的 429 让下一轮不上线）；全套 319 项在 `--max-concurrency 1` 下全过。
+
 ## 0.2.29 — 2026-12-25
 
 - 客户端身份对齐官方桌面端 1.3.7：聊天请求使用 `@raccoon/office-desktop` / `desktop-windows-x64` / `v1.3.7` / `official`；普通原生 API 独立使用 `raccoon-work` / OS-only platform / 裸 `1.3.7` / `X-Client-Page: background`，不再混用 chat 身份。

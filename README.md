@@ -1,3 +1,12 @@
+## 0.2.30 · 流式超时、429 静默期、报错带模型 id
+
+- 流式不再无限等：聊天流按「首包 120 秒 / 包间空闲 300 秒」卡（`RACCOON_STREAM_FIRST_MS`、`RACCOON_STREAM_IDLE_MS` 可改），超时往流里补一条 `upstream_timeout` 错误帧再补 `data: [DONE]`，客户端能看到原因而不是一直转圈；长回答只要还在吐 token 就不会被总时长掐断。
+- 429 静默期：上游 429 只要在 `Retry-After` 里点明了等待时长，这个账号就在本地被按住同样久（封顶 30 分钟），期间直接回 `account_cooldown` 不发上游；没点名等待的 429 原样透传，交给宿主路由判断。200109 仍走原来的三小时。
+- 报错带模型 id：非 2xx 响应带 `x-magpie-error-model` 头，JSON 体顶层与 `error.model` 补上模型 id；`200114`（403 全拒）与 `1000007`（积分不足）在商汤原话前补一句能读懂的中文。
+- 请求体兜底：无参数工具的 `parameters: {}` 补成 `{"type":"object","properties":{}}`（商汤会 400 掉整轮）；`max_tokens` / `max_completion_tokens` / `max_output_tokens` 超过目录给该模型的上限时压回上限（商汤回 2013）。
+- 脱敏兜底：错误与日志里多盖一层 `sk-` / `pk-` / `rk-` 前缀 key、`AIza` Google key、`access_token=` / `password=` 这类参数对。
+- 回归：`raccoon.test.mjs` 300 项 + 新增 `stream-guard.test.mjs` 19 项，共 319 项全过（`bun test --max-concurrency 1`）。并发跑时 `checkin single-flights…` / `onboarding settlement…` 两项偶发时序失败，串行稳定通过。
+
 ## 0.2.29 · 对齐官方桌面端 1.3.7 + IAM 掉登录修复
 
 - 聊天身份：`@raccoon/office-desktop`、`desktop-windows-x64`、`v1.3.7`、`official`、OS 版本；保留 OpenAI Python 2.8.0 / CPython 3.12.13。

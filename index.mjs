@@ -74,6 +74,18 @@ const EARLY_MS = 60 * 1000
 const LEAD_MS = 5 * 60 * 1000
 const KEEP_RENEWED_MS = 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
+// A stream is bounded per read, never per answer: the wait for the first
+// chunk and the idle wait between two of them, so a long answer that keeps
+// sending tokens is never cut while a stalled one is closed with an SSE error
+// frame the client can show. Env overrides are for tests and odd networks.
+const DEFAULT_STREAM_FIRST_MS = 120_000
+const DEFAULT_STREAM_IDLE_MS = 300_000
+const envMs = (name, fallback) => {
+  const raw = String(process.env[name] ?? "").trim()
+  if (!/^\d+(?:\.\d+)?$/.test(raw)) return fallback
+  const n = Math.floor(Number(raw))
+  return n > 0 ? n : fallback
+}
 
 const desktopPlatform = (plat = process.platform) =>
   plat === "darwin" ? "desktop-macos" : plat === "win32" ? "desktop-windows" : plat === "linux" ? "desktop-linux" : "unknown"
@@ -427,6 +439,11 @@ function maskSaid(text, secret, max = SAID_MAX) {
   said = said
     .replace(/eyJ[A-Za-z0-9_-]{6,}(?:\.|%2[eE])[A-Za-z0-9_-]{6,}(?:(?:\.|%2[eE])[A-Za-z0-9_-]*)?/g, "…")
     .replace(/\b(bearer)(?:\s+|%20)+[^\s"'\\,<>;）)]+/gi, "$1 …")
+    // the shapes a proxy page, a refresh endpoint or an upstream exception
+    // echo back: a key with a vendor prefix, a Google key, a parameter pair
+    .replace(/\b(sk|pk|rk)[-_][A-Za-z0-9_-]{12,}\b/gi, "…")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "…")
+    .replace(/\b((?:access|refresh|id)[_-]?token|password|passwd|secret|cookie)(\s*[=:]\s*)("[^"]{6,}"|'[^']{6,}'|[^"&\s,;}，。；）)]{6,})/gi, "$1$2…")
   return said.length > max ? `${said.slice(0, max).trimEnd()}…` : said
 }
 
@@ -1228,6 +1245,227 @@ async function restrictedAnswer(res, signInState, secret) {
   )
 }
 
+// ---- Stream bounds, a short 429 rest, named errors, the body Raccoon accepts -
+
+const streamFirstMs = () => envMs("RACCOON_STREAM_FIRST_MS", DEFAULT_STREAM_FIRST_MS)
+const streamIdleMs = () => envMs("RACCOON_STREAM_IDLE_MS", DEFAULT_STREAM_IDLE_MS)
+
+function streamTimeoutSaid(ms, first) {
+  const seconds = Math.max(1, Math.round(ms / 1000))
+  return first
+    ? `商汤小浣熊上游 ${seconds} 秒内没有返回第一个数据块，已断开，请重试 [upstream_timeout]`
+    : `商汤小浣熊上游已 ${seconds} 秒没有新数据，已断开，请重试 [upstream_timeout]`
+}
+
+function streamTimeoutFrame(ms, first) {
+  const payload = { error: { message: streamTimeoutSaid(ms, first), type: "upstream_timeout", code: "upstream_timeout" } }
+  return `data: ${JSON.stringify(payload)}\n\n`
+}
+
+// readWithTimeout bounds one upstream body read. The error carries what the
+// frame needs: which wait ran out, and how long it was.
+async function readWithTimeout(reader, ms, first) {
+  if (!(ms > 0)) return reader.read()
+  let timer = null
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(streamTimeoutSaid(ms, first))
+      error.code = "upstream_timeout"
+      error.first = first
+      error.waitedMs = ms
+      reject(error)
+    }, ms)
+  })
+  try {
+    return await Promise.race([reader.read(), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// timedSseBody turns a stalled upstream body into the last frame a client can
+// read, instead of a socket that never answers again.
+function timedSseBody(body, { firstMs = streamFirstMs(), idleMs = streamIdleMs() } = {}) {
+  const reader = body.getReader()
+  const encoder = new TextEncoder()
+  let firstChunk = true
+  return new ReadableStream({
+    async pull(controller) {
+      let read
+      try {
+        read = await readWithTimeout(reader, firstChunk ? firstMs : idleMs, firstChunk)
+      } catch (error) {
+        await reader.cancel(error).catch(() => {})
+        if (error?.code !== "upstream_timeout") {
+          controller.error(error)
+          return
+        }
+        controller.enqueue(encoder.encode(streamTimeoutFrame(error.waitedMs ?? idleMs, error.first === true)))
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+        controller.close()
+        return
+      }
+      if (read.done) {
+        controller.close()
+        return
+      }
+      firstChunk = false
+      controller.enqueue(read.value)
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
+}
+
+// A 429 that isn't the restriction carries no three-hour rest of its own. When
+// it names one (Retry-After), the account stays off the wire for that long
+// instead of being asked again on every turn; a 429 that names none goes on as
+// it came, for the host's own routing to judge.
+const COOLDOWN_RATE_MS = 60_000
+const COOLDOWN_MAX_MS = 30 * 60_000
+const cooldowns = new Map()
+
+const cooldownKeyOf = (a) => usageAccount(a) || (a?.access ? `access:${stripBearer(a.access).slice(-16)}` : "")
+
+function cooldownLeft(key) {
+  if (!key) return 0
+  const until = cooldowns.get(key) ?? 0
+  if (until <= Date.now()) {
+    cooldowns.delete(key)
+    return 0
+  }
+  return until - Date.now()
+}
+
+function noteCooldown(key, ms) {
+  if (!key) return 0
+  const asked = Number.isFinite(ms) && ms > 0 ? ms : COOLDOWN_RATE_MS
+  const wait = Math.min(Math.max(Math.round(asked), 1_000), COOLDOWN_MAX_MS)
+  if (Date.now() + wait > (cooldowns.get(key) ?? 0)) cooldowns.set(key, Date.now() + wait)
+  return wait
+}
+
+function clearCooldown(key) {
+  if (key) cooldowns.delete(key)
+}
+
+// retryAfterOf reads the wait a 429 asks for: seconds, or the HTTP date a proxy
+// writes. 0 when it names none.
+function retryAfterOf(res) {
+  const header = (res.headers.get("retry-after") || "").trim()
+  if (!header) return 0
+  if (/^\d+(?:\.\d+)?$/.test(header)) return Math.round(Number(header) * 1000)
+  const when = Date.parse(header)
+  return Number.isFinite(when) ? Math.max(when - Date.now(), 0) : 0
+}
+
+function cooldownAnswer(ms, signInState) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000))
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: `商汤小浣熊刚对这个账号回过 429，本地暂停 ${seconds} 秒再试 [account_cooldown]`,
+        type: "raccoon_cooldown",
+        code: "account_cooldown",
+        resets_at: Math.ceil(Date.now() / 1000) + seconds,
+      },
+    }),
+    {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "Retry-After": String(seconds),
+        "X-Magpie-Sign-In": signInState,
+      },
+    },
+  )
+}
+
+const UPSTREAM_CODES = {
+  200114: "商汤小浣熊把这个账号的对话全部拒绝了（200114，风控；官方桌面端同样如此）",
+  1000007: "这个账号的积分余额不足（1000007）；目录里标 free 的模型也可能因余额不足被拒",
+}
+
+function errorCodeOf(payload) {
+  const code = payload?.code ?? payload?.error?.code ?? payload?.data?.code
+  return code == null ? "" : String(code).trim()
+}
+
+// decorateUpstreamError says which model a refused request went out under
+// (x-magpie-error-model, and model on the body) and spells out the two codes
+// whose words a user cannot act on. A 429 keeps its body exactly as Raccoon
+// wrote it — only the headers are added — and a body that isn't JSON passes
+// untouched.
+async function decorateUpstreamError(res, requestedModel, signInState) {
+  if (res.ok) return res
+  const headers = new Headers(res.headers)
+  headers.set("X-Magpie-Sign-In", signInState)
+  if (requestedModel) headers.set("x-magpie-error-model", requestedModel)
+  if (res.status === 429) {
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+  }
+  let text = ""
+  try {
+    text = await res.clone().text()
+  } catch {
+    return res
+  }
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {}
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  }
+  const explained = UPSTREAM_CODES[errorCodeOf(payload)]
+  if (explained) {
+    const said = vendorErrorText(payload, "")
+    const message = said ? `${explained}：${said}` : explained
+    if (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string") payload.error.message = message
+    else if (payload.message === undefined || typeof payload.message === "string") payload.message = message
+  }
+  if (requestedModel) {
+    if (payload.error && typeof payload.error === "object" && payload.error.model == null) payload.error.model = requestedModel
+    if (payload.model == null) payload.model = requestedModel
+  }
+  headers.delete("content-length")
+  return new Response(JSON.stringify(payload), { status: res.status, statusText: res.statusText, headers })
+}
+
+const OUTPUT_FIELDS = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+
+// A tool that takes no arguments arrives as `parameters: {}`, which Raccoon
+// refuses with 400 "must be a JSON Schema of type object" and the whole chat
+// with it. Naming the type costs nothing when it is already there.
+function objectToolParams(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.tools)) return false
+  let changed = false
+  for (const tool of body.tools) {
+    const fn = tool && typeof tool === "object" ? tool.function : null
+    const params = fn && typeof fn === "object" ? fn.parameters : undefined
+    if (!params || typeof params !== "object" || Array.isArray(params) || "type" in params) continue
+    params.type = "object"
+    if (!("properties" in params)) params.properties = {}
+    changed = true
+  }
+  return changed
+}
+
+// More output tokens than the catalog gives a model is refused (2013); asking
+// for the model's own limit is what the vendor serves anyway.
+function capOutputTokens(body, limit) {
+  if (!body || !(limit > 0)) return false
+  let changed = false
+  for (const field of OUTPUT_FIELDS) {
+    if (typeof body[field] === "number" && body[field] > limit) {
+      body[field] = limit
+      changed = true
+    }
+  }
+  return changed
+}
+
 // ---- SSE model rewrite ------------------------------------------------------
 
 function rewriteSseModel(res, requestedModel, signInHeader, models = currentCatalog() ?? FALLBACK_MODELS) {
@@ -1266,7 +1504,10 @@ function rewriteSseModel(res, requestedModel, signInHeader, models = currentCata
     })()
   }
   if (!ct.includes("text/event-stream")) {
-    return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+    // A body the vendor forgot to label still gets the stall guard: the bytes
+    // pass through as they came, only a stream that stops speaking is closed.
+    const body = res.body ? timedSseBody(res.body, { firstMs: streamFirstMs(), idleMs: streamIdleMs() }) : res.body
+    return new Response(body, { status: res.status, statusText: res.statusText, headers })
   }
   const dec = new TextDecoder()
   const enc = new TextEncoder()
@@ -1281,7 +1522,7 @@ function rewriteSseModel(res, requestedModel, signInHeader, models = currentCata
     } catch {}
     return line
   }
-  const stream = res.body.pipeThrough(
+  const stream = timedSseBody(res.body, { firstMs: streamFirstMs(), idleMs: streamIdleMs() }).pipeThrough(
     new TransformStream({
       transform(chunk, controller) {
         buf += dec.decode(chunk, { stream: true })
@@ -1341,6 +1582,9 @@ function attachBillCredit(res, requestedModel, signInHeader, models, matcher, ke
   let billed = false
   let waiting = null
   let responseModel = requestedModel
+  const firstMs = streamFirstMs()
+  const idleMs = streamIdleMs()
+  let firstChunk = true
   const reader = res.body.getReader()
   const output = new ReadableStream({
     async pull(controller) {
@@ -1362,11 +1606,14 @@ function attachBillCredit(res, requestedModel, signInHeader, models, matcher, ke
             controller.close()
             return
           }
-          const { value, done: ended } = await reader.read()
+          const { value, done: ended } = await readWithTimeout(reader, firstChunk ? firstMs : idleMs, firstChunk)
           if (ended) {
             buffer += decoder.decode()
             done = true
-          } else buffer += decoder.decode(value, { stream: true })
+          } else {
+            firstChunk = false
+            buffer += decoder.decode(value, { stream: true })
+          }
           const lines = ended ? [...buffer.split(/\r?\n/), ""] : buffer.split(/\r?\n/)
           buffer = lines.pop() ?? ""
           const outputLines = []
@@ -1392,7 +1639,21 @@ function attachBillCredit(res, requestedModel, signInHeader, models, matcher, ke
             return
           }
         }
-      } catch (error) { cancel(); controller.error(error) }
+      } catch (error) {
+        if (error?.code === "upstream_timeout") {
+          controller.enqueue(encoder.encode(streamTimeoutFrame(error.waitedMs ?? idleMs, error.first === true)))
+          if (!doneSent) {
+            doneSent = true
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+          }
+          cancel()
+          await reader.cancel(error).catch(() => {})
+          controller.close()
+          return
+        }
+        cancel()
+        controller.error(error)
+      }
     },
     async cancel(reason) { cancel(); await reader.cancel(reason).catch(() => {}) },
   })
@@ -2899,6 +3160,24 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
               parsedBody = JSON.parse(bodyText)
             }
 
+            // Two refusals this request can still avoid: a tool schema that
+            // names no type, and more output tokens than the model is given.
+            if (chatPath) {
+              let tuned = null
+              try {
+                tuned = typeof bodyText === "string" ? JSON.parse(bodyText) : null
+              } catch {}
+              if (tuned) {
+                const limit = catalogModel(requestedModel, models)?.output
+                const fixedTools = objectToolParams(tuned)
+                const capped = capOutputTokens(tuned, limit)
+                if (fixedTools || capped) {
+                  bodyText = JSON.stringify(tuned)
+                  parsedBody = tuned
+                }
+              }
+            }
+
             let creditKey = ""
             let creditAccount = ""
             const sendOnce = (cred) => {
@@ -2925,6 +3204,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
                 body: bodyText,
               })
             }
+
+            // An account Raccoon just refused stays off the wire for the rest
+            // the answer named, instead of being asked again on every turn.
+            const cooldownKey = cooldownKeyOf(a)
+            const cooling = cooldownLeft(cooldownKey)
+            if (cooling > 0) return cooldownAnswer(cooling, didRenew ? "renewed" : "kept")
 
             let res = await sendOnce(a)
             let refusal = await chatRefusal(res)
@@ -2954,7 +3239,17 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             signInState ??= refusal ? await signInAfterChat401(refusal, a) : didRenew && res.ok ? "renewed" : "kept"
             const restricted = await restrictedAnswer(res, signInState, a?.access)
             if (restricted) return restricted
-            return attachBillCredit(res, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount)
+            if (res.status === 429) {
+              // Only a rest the answer itself names is kept: a bare 429 is a
+              // rate limit magpie's own routing should judge, so it goes on
+              // and nothing is remembered.
+              const asked = retryAfterOf(res)
+              if (asked > 0) noteCooldown(cooldownKey, asked)
+            } else if (res.ok) {
+              clearCooldown(cooldownKey)
+            }
+            const answered = await decorateUpstreamError(res, requestedModel, signInState)
+            return attachBillCredit(answered, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount)
             })
           },
         }
@@ -3160,4 +3455,19 @@ export const _internal = {
   sameStableAccount,
   accountProxy,
   proxyFetch,
+  streamTimeoutSaid,
+  streamTimeoutFrame,
+  readWithTimeout,
+  timedSseBody,
+  cooldownKeyOf,
+  cooldownLeft,
+  noteCooldown,
+  clearCooldown,
+  cooldowns,
+  retryAfterOf,
+  cooldownAnswer,
+  decorateUpstreamError,
+  objectToolParams,
+  capOutputTokens,
+  UPSTREAM_CODES,
 }
