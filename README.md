@@ -35,7 +35,7 @@ magpie plugin add github:Johorion/magpie-raccoon-plus
 
 The provider keeps the protocol ID `raccoon`, so existing Raccoon account records and routes can be reused. After installation, sign in and enable **automatic check-in** on the provider's account card. The claim worker runs in a headless browser by default.
 
-This independent package is derived from the Raccoon provider in [magpie-community/plugins](https://github.com/magpie-community/plugins), under the MIT License. It is not published by SenseTime.
+This independent package is created and maintained by johorion under the MIT License. Copyright (c) 2026 johorion. It is not published by SenseTime.
 
 ## 每账号出口 IP（Cliproxy）
 
